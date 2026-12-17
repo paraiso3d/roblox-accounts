@@ -36,6 +36,12 @@ Click **Phone view**, open the shown address in the phone's browser and type the
 - Only private network addresses are accepted, and Tailscale addresses if the PC uses it. The connection is plain HTTP, so use it on a network you trust, not on public Wi-Fi.
 - The PC has to stay on and awake.
 
+### Android app
+
+`phone-app` holds a small Android app (Android 8 or newer) that opens phone view full screen, finds the PC on the same Wi-Fi and keeps the screen on. It is a window onto the PC's own page, needs only the internet permission and opens private network addresses only. `phone-app/Build.ps1` builds it without Android Studio and says which downloads it needs.
+
+The signing key is made outside this folder, in `RobloxAccounts-PhoneKey`. Back it up and never share it: without it, phones can't update the app, and with it, someone else could.
+
 ## Low graphics and FPS limit
 
 These are Roblox's own settings, the ones in its in-game menu. Roblox reads them from `%LOCALAPPDATA%\Roblox\GlobalBasicSettings_<number>.xml` when a game starts and writes them back when it closes, so the app sets them again before every Play.

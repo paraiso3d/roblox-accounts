@@ -1,6 +1,8 @@
 # Built or downloaded files
 *.exe
 *.dll
+*.apk
+*.zip
 # Test pictures
 tests/*.png
 tests/*.bmp
@@ -10,3 +12,7 @@ Data/
 RobloxAccounts-Data/
 # Earlier versions kept on this PC only
 Extras/
+# Signing key of the phone app
+*.p12
+*.keystore
+password.txt
