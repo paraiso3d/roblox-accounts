@@ -1,0 +1,12 @@
+# Built or downloaded files
+*.exe
+*.dll
+# Test pictures
+tests/*.png
+tests/*.bmp
+__pycache__/
+# Logins live outside this folder; never commit them if someone copies them here
+Data/
+RobloxAccounts-Data/
+# Earlier versions kept on this PC only
+Extras/
