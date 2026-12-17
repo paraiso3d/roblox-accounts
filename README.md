@@ -42,6 +42,10 @@ Click **Phone view**, open the shown address in the phone's browser and type the
 
 The signing key is made outside this folder, in `RobloxAccounts-PhoneKey`. Back it up and never share it: without it, phones can't update the app, and with it, someone else could.
 
+### Two Roblox (phone only, no PC)
+
+`two-app` is a separate Android app that makes a work profile on the phone, where a second, unchanged Roblox from the Play Store runs with its own login. Android allows one such profile, so it is two accounts at most. It asks for no permissions. Build it with `phone-app/Build.ps1 -App <path to two-app> -Out <path>\TwoRoblox.apk` and the same downloads. Not yet tried on a real phone.
+
 ## Low graphics and FPS limit
 
 These are Roblox's own settings, the ones in its in-game menu. Roblox reads them from `%LOCALAPPDATA%\Roblox\GlobalBasicSettings_<number>.xml` when a game starts and writes them back when it closes, so the app sets them again before every Play.
