@@ -20,6 +20,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -45,6 +46,7 @@ static class Win
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int cmd);
     [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr h);
     [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)] public static extern int SetWindowTheme(IntPtr h, string app, string ids);
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr h, int attr, out RECT r, int size);
     public delegate void EventProc(IntPtr hook, uint ev, IntPtr h, int obj, int child, uint thread, uint time);
     [DllImport("user32.dll")] public static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, EventProc cb, uint pid, uint thread, uint flags);
@@ -368,30 +370,157 @@ static class Config
 
 static class Theme
 {
-    public static readonly Color Side = Color.FromArgb(24, 26, 32), Card = Color.FromArgb(34, 37, 45), Selected = Color.FromArgb(47, 57, 82),
-        Text = Color.FromArgb(238, 240, 245), Dim = Color.FromArgb(160, 166, 180), Accent = Color.FromArgb(66, 112, 235),
-        Green = Color.FromArgb(82, 200, 120), Amber = Color.FromArgb(240, 180, 80), Main = Color.FromArgb(17, 19, 24);
+    public static readonly Color Side = Color.FromArgb(21, 23, 30), Card = Color.FromArgb(32, 35, 45), Hover = Color.FromArgb(43, 47, 60), Selected = Color.FromArgb(38, 48, 78), Line = Color.FromArgb(48, 53, 67),
+        Text = Color.FromArgb(238, 240, 245), Dim = Color.FromArgb(154, 161, 178), Off = Color.FromArgb(98, 104, 120), Accent = Color.FromArgb(72, 118, 240),
+        Green = Color.FromArgb(82, 200, 120), Amber = Color.FromArgb(240, 180, 80), Red = Color.FromArgb(245, 120, 120), Main = Color.FromArgb(14, 16, 21);
     static readonly Color[] Avatars = { Color.FromArgb(66, 112, 235), Color.FromArgb(200, 80, 110), Color.FromArgb(38, 140, 110), Color.FromArgb(150, 90, 210), Color.FromArgb(190, 110, 40), Color.FromArgb(40, 130, 170) };
-    public static Color Avatar(int i) { return Avatars[i % Avatars.Length]; }
+    public static Color Avatar(int i) { return Avatars[Math.Max(0, i) % Avatars.Length]; }
+    public static void Round(Graphics g, Color c, RectangleF r, float radius) { using (var p = Path(r, radius)) using (var b = new SolidBrush(c)) g.FillPath(b, p); }
+    public static void Outline(Graphics g, Color c, RectangleF r, float radius, float width) { r.Inflate(-width / 2, -width / 2); using (var p = Path(r, radius)) using (var n = new Pen(c, width)) g.DrawPath(n, p); }
+    static GraphicsPath Path(RectangleF r, float radius)
+    {
+        float d = Math.Max(1, Math.Min(radius * 2, Math.Min(r.Width, r.Height))); var p = new GraphicsPath();
+        p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.Right - d, r.Y, d, d, 270, 90); p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90); p.AddArc(r.X, r.Bottom - d, d, d, 90, 90); p.CloseFigure(); return p;
+    }
+    public static string Memory(long mb) { return mb < 1000 ? mb + " MB" : (mb / 1024.0).ToString("0.0") + " GB"; }
 }
 
 class FlatBtn : Button
 {
+    public bool Accent, Danger; public Color Fill = Theme.Card; public string Glyph;     // Glyph: a picture from Windows' own icon font
+    protected bool hover, down; bool chosen;
+    public bool Chosen { get { return chosen; } set { if (chosen != value) { chosen = value; Invalidate(); } } }
     public FlatBtn(string text, bool accent, EventHandler click)
     {
-        Text = text; AutoSize = true; AutoSizeMode = AutoSizeMode.GrowAndShrink; FlatStyle = FlatStyle.Flat; FlatAppearance.BorderSize = 0;
-        BackColor = accent ? Theme.Accent : Theme.Card; ForeColor = Theme.Text;
-        FlatAppearance.MouseOverBackColor = ControlPaint.Light(BackColor, 0.15f);
-        Padding = new Padding(8, 4, 8, 4); Margin = new Padding(0, 0, 6, 6); Cursor = Cursors.Hand; UseMnemonic = false;
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        Text = text; Accent = accent; AutoSize = true; AutoSizeMode = AutoSizeMode.GrowAndShrink; ForeColor = Theme.Text;
+        Margin = new Padding(0, 0, 6, 6); Cursor = Cursors.Hand; UseMnemonic = false;
         Click += click;
     }
-    // Windows draws disabled text in a colour that is unreadable on a dark background.
+    protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
+    protected override void OnMouseLeave(EventArgs e) { hover = down = false; Invalidate(); base.OnMouseLeave(e); }
+    protected override void OnMouseDown(MouseEventArgs e) { down = true; Invalidate(); base.OnMouseDown(e); }
+    protected override void OnMouseUp(MouseEventArgs e) { down = false; Invalidate(); base.OnMouseUp(e); }
+    public override Size GetPreferredSize(Size proposed)
+    {
+        var t = TextRenderer.MeasureText(Text, Font, Size.Empty, TextFormatFlags.NoPrefix);
+        return new Size(t.Width + Font.Height + (Glyph == null ? 0 : Font.Height * 5 / 4), Font.Height * 2);
+    }
+    protected void Focus(Graphics g, RectangleF r, float radius) { if (Focused && ShowFocusCues) Theme.Outline(g, Theme.Text, r, radius, 1.6f); }
     protected override void OnPaint(PaintEventArgs e)
     {
-        base.OnPaint(e);
-        if (Enabled) return;
-        using (var b = new SolidBrush(BackColor)) e.Graphics.FillRectangle(b, ClientRectangle);
-        TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle, BackColor == Theme.Accent ? Theme.Text : Color.FromArgb(105, 110, 124), TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        var g = e.Graphics; g.Clear(Parent == null ? Theme.Side : Parent.BackColor); g.SmoothingMode = SmoothingMode.AntiAlias;
+        bool strong = Accent || Chosen; var r = new RectangleF(0, 0, Width - 1, Height - 1); float radius = Font.Height * .45f;
+        var fill = strong ? Theme.Accent : Fill; if (Enabled && down) fill = ControlPaint.Dark(fill, .02f); else if (Enabled && hover) fill = strong ? ControlPaint.Light(fill, .25f) : Theme.Hover;
+        if (!Enabled) fill = Color.FromArgb(strong ? 90 : 120, fill);
+        Theme.Round(g, fill, r, radius); Focus(g, r, radius);
+        var c = !Enabled ? Theme.Off : Danger && hover ? Theme.Red : strong ? Color.White : Theme.Text;
+        var flags = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine; var box = ClientRectangle;
+        if (Glyph != null)
+        {
+            int w = Font.Height * 5 / 4; using (var f = new Font("Segoe MDL2 Assets", Font.Size)) TextRenderer.DrawText(g, Glyph, f, new Rectangle(Font.Height / 2, 1, w, Height), c, flags);
+            box = new Rectangle(w + Font.Height / 3, 0, Width - w - Font.Height / 3, Height);
+        }
+        TextRenderer.DrawText(g, Text, Font, box, c, flags);
+    }
+}
+
+// A settings line with an on/off switch. Text holds the full state ("Live previews: on") for screen readers.
+class Switch : FlatBtn
+{
+    public string Label; public bool On, Warn;
+    public Switch(string label, string text, EventHandler click) : base(text, false, click) { Label = label; Margin = new Padding(0); Dock = DockStyle.Fill; }
+    public void Set(bool on, string text, bool warn) { if (On == on && Text == text && Warn == warn) return; On = on; Warn = warn; Text = text; Invalidate(); }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.Clear(Parent.BackColor); g.SmoothingMode = SmoothingMode.AntiAlias; int h = Font.Height;
+        var r = new RectangleF(0, 0, Width - 1, Height - 1); if (hover) Theme.Round(g, Theme.Hover, r, h * .4f); Focus(g, r, h * .4f);
+        TextRenderer.DrawText(g, Label, Font, new Rectangle(h / 2, 0, Width - h * 4, Height), Warn ? Theme.Amber : Theme.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        float ph = h * 1.05f, pw = h * 1.95f, x = Width - pw - h * .5f, y = (Height - ph) / 2, k = ph * .2f;
+        Theme.Round(g, On ? Theme.Accent : Color.FromArgb(74, 80, 97), new RectangleF(x, y, pw, ph), ph / 2);
+        using (var b = new SolidBrush(On ? Color.White : Color.FromArgb(200, 205, 216))) g.FillEllipse(b, On ? x + pw - ph + k : x + k, y + k, ph - 2 * k, ph - 2 * k);
+    }
+}
+
+// Rounded box behind the settings.
+class Box : TableLayoutPanel
+{
+    public Box() { DoubleBuffered = true; BackColor = Theme.Card; AutoSize = true; AutoSizeMode = AutoSizeMode.GrowAndShrink; Dock = DockStyle.Fill; ColumnCount = 1; ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); }
+    protected override void OnPaintBackground(PaintEventArgs e) { e.Graphics.Clear(Parent.BackColor); e.Graphics.SmoothingMode = SmoothingMode.AntiAlias; Theme.Round(e.Graphics, Theme.Card, new RectangleF(0, 0, Width - 1, Height - 1), Font.Height * .6f); }
+    protected override void OnResize(EventArgs e) { base.OnResize(e); Invalidate(); }
+}
+
+// "2.1 GB memory free" with a thin bar that shows how full the memory is.
+class MemoryBar : Label
+{
+    public double Used;
+    public MemoryBar() { AutoSize = false; Dock = DockStyle.Fill; DoubleBuffered = true; UseMnemonic = false; }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias; int h = Font.Height; float y = h * 1.45f, t = Math.Max(3, h * .25f);
+        TextRenderer.DrawText(g, Text, Font, new Rectangle(0, 0, Width, h + 2), ForeColor, TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+        Theme.Round(g, Theme.Card, new RectangleF(1, y, Width - 3, t), t / 2);
+        Theme.Round(g, ForeColor == Theme.Amber ? Theme.Amber : Theme.Accent, new RectangleF(1, y, (float)((Width - 3) * Math.Max(.02, Math.Min(1, Used))), t), t / 2);
+    }
+}
+
+// Low graphics and the FPS limit. Both are Roblox's own settings, the ones in its in-game menu. Roblox reads them
+// from this file when a game starts and writes them back when it closes, so they are set again before every Play.
+static class RobloxSettings
+{
+    static readonly string[] Keys = { "FramerateCap", "GraphicsQualityLevel", "SavedQualityLevel" };
+    public static bool Low; public static int Fps;                                        // Fps 0: leave it alone
+    static readonly Dictionary<string, string> before = new Dictionary<string, string>();  // the user's own values, to put back
+    static string Saved { get { return Path.Combine(Config.Data, "settings.txt"); } }
+
+    public static void Load()
+    {
+        if (!File.Exists(Saved)) return;
+        foreach (var l in File.ReadAllLines(Saved))
+        {
+            var p = l.Split('='); int v; if (p.Length != 2 || !int.TryParse(p[1], out v)) continue;
+            if (p[0] == "low") Low = v == 1; else if (p[0] == "fps") Fps = v == 15 || v == 30 || v == 60 ? v : 0; else if (Keys.Contains(p[0])) before[p[0]] = p[1];
+        }
+    }
+    public static void Save()
+    {
+        var l = new List<string> { "low=" + (Low ? 1 : 0), "fps=" + Fps }; l.AddRange(before.Select(b => b.Key + "=" + b.Value));
+        File.WriteAllLines(Saved + ".new", l); if (File.Exists(Saved)) File.Replace(Saved + ".new", Saved, null); else File.Move(Saved + ".new", Saved);
+    }
+    static string Wanted(string key) { return key == "FramerateCap" ? (Fps > 0 ? Fps.ToString() : null) : Low ? "1" : null; }
+    public static bool Restoring { get { return before.Keys.Any(k => Wanted(k) == null); } }
+
+    static string Find()
+    {
+        var dir = Config.TestLaunch != null ? Config.Data : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Roblox");
+        if (!Directory.Exists(dir)) return null;
+        return Directory.GetFiles(dir, "GlobalBasicSettings_*.xml").Where(f => Regex.IsMatch(Path.GetFileName(f), @"^GlobalBasicSettings_\d+\.xml$")).OrderByDescending(f => int.Parse(Regex.Match(f, @"_(\d+)\.xml$").Groups[1].Value)).FirstOrDefault();
+    }
+    // Returns a reason if it couldn't be done. noneOpen: no Roblox is left that could write its low settings back.
+    public static string Apply(bool noneOpen)
+    {
+        if (!Low && Fps == 0 && before.Count == 0) return null;
+        for (int attempt = 0; ; attempt++)
+            try
+            {
+                var file = Find(); if (file == null) return "Open Roblox once first, so it creates its settings";
+                if ((File.GetAttributes(file) & FileAttributes.ReadOnly) != 0) return "Roblox's settings file is write-protected";
+                string text = File.ReadAllText(file), now = text; bool missing = false;
+                foreach (var k in Keys)
+                {
+                    var m = Regex.Match(now, "(<(int|token) name=\"" + k + "\">)(-?\\d+)(</\\2>)"); var want = Wanted(k);
+                    if (!m.Success) { missing |= want != null; continue; }
+                    if (want != null && !before.ContainsKey(k)) before[k] = m.Groups[3].Value;
+                    if (want == null && !before.TryGetValue(k, out want)) continue;
+                    now = now.Substring(0, m.Groups[3].Index) + want + now.Substring(m.Groups[3].Index + m.Groups[3].Length);
+                }
+                Save();                                                                   // first the old values, then the change
+                if (now != text) { File.WriteAllText(file + ".new", now, new UTF8Encoding(false)); File.Replace(file + ".new", file, null); }
+                if (noneOpen && Restoring) { foreach (var k in before.Keys.Where(k => Wanted(k) == null).ToList()) before.Remove(k); Save(); }
+                return missing ? "This Roblox version keeps its settings in another way" : null;
+            }
+            catch (IOException ex) { if (attempt == 4) return ex.Message; Thread.Sleep(80); }
+            catch (UnauthorizedAccessException ex) { if (attempt == 4) return ex.Message; Thread.Sleep(80); }      // also what a file in use can look like
     }
 }
 
@@ -405,7 +534,8 @@ class Tile : Panel
         Key = key; Cursor = Cursors.Hand; DoubleBuffered = true; BackColor = Theme.Main;
         MouseEnter += delegate { hover = true; Invalidate(); }; MouseLeave += delegate { hover = false; Invalidate(); };
     }
-    Rectangle Picture { get { return new Rectangle(3, 3, Width - 6, Height - Caption - 3); } }
+    int Edge { get { return Caption / 5; } }
+    Rectangle Picture { get { return new Rectangle(Edge, Edge, Width - 2 * Edge, Height - Caption - Edge); } }
     public void UpdatePreview(Form top, IntPtr window, bool live)
     {
         if (preview != IntPtr.Zero && (source != window || !live)) Drop();
@@ -419,21 +549,23 @@ class Tile : Panel
     protected override void Dispose(bool d) { Drop(); base.Dispose(d); }
     protected override void OnPaint(PaintEventArgs e)
     {
-        var g = e.Graphics;
-        using (var b = new SolidBrush(hover ? Theme.Selected : Theme.Card)) g.FillRectangle(b, ClientRectangle);
+        var g = e.Graphics; g.Clear(Parent.BackColor); g.SmoothingMode = SmoothingMode.AntiAlias; var all = new RectangleF(0, 0, Width - 1, Height - 1); float round = Caption * .28f;
+        Theme.Round(g, hover ? Theme.Hover : Theme.Card, all, round); if (hover) Theme.Outline(g, Theme.Accent, all, round, 2);
         using (var b = new SolidBrush(Color.Black)) g.FillRectangle(b, Picture);
         TextRenderer.DrawText(g, "Preview paused", Font, Picture, Theme.Dim, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
-        g.SmoothingMode = SmoothingMode.AntiAlias; int dot = Caption / 4, top = Height - Caption;
-        using (var b = new SolidBrush(Avatar)) g.FillEllipse(b, dot, top + (Caption - dot) / 2, dot, dot);
-        var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix; int x = dot * 5 / 2, half = (Width - x) / 2;
-        using (var f = new Font("Segoe UI Semibold", 10f)) TextRenderer.DrawText(g, Text, f, new Rectangle(x, top, half, Caption), Theme.Text, flags);
-        TextRenderer.DrawText(g, Status, Font, new Rectangle(x + half, top, half - dot, Caption), StatusColor, flags | TextFormatFlags.Right);
+        int d = Caption * 3 / 5, top = Height - Caption, x = Edge + d + Caption / 4; var av = new Rectangle(Edge, top + (Caption - d) / 2, d, d);
+        using (var b = new SolidBrush(Avatar)) g.FillEllipse(b, av);
+        using (var f = new Font("Segoe UI Semibold", 9f)) TextRenderer.DrawText(g, Text.Length == 0 ? "" : Text.Substring(0, 1).ToUpper(), f, av, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+        var flags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix; int right = Math.Min(TextRenderer.MeasureText(Status, Font).Width + 4, (Width - x - Edge) * 2 / 3), left = Width - x - Edge - right;
+        using (var f = new Font("Segoe UI Semibold", 10f)) TextRenderer.DrawText(g, Text, f, new Rectangle(x, top, left, Caption), Theme.Text, flags);
+        TextRenderer.DrawText(g, Status, Font, new Rectangle(x + left, top, right, Caption), StatusColor, flags | TextFormatFlags.Right);
     }
 }
 
 class CardList : ListBox
 {
     public CardList() { DoubleBuffered = true; DrawMode = DrawMode.OwnerDrawFixed; BorderStyle = BorderStyle.None; IntegralHeight = false; }
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Win.SetWindowTheme(Handle, "DarkMode_Explorer", null); }     // dark scroll bar
 }
 
 class MainForm : Form
@@ -455,8 +587,9 @@ class MainForm : Form
     Win.EventProc onEvent; IntPtr hook;
     readonly CardList list = new CardList();
     readonly Panel browserHost = new Panel(), empty = new Panel();
-    readonly Label multi, memory, address, emptyText;
-    readonly FlatBtn btnMulti, btnPop, btnShow, btnMin, btnClose, btnRename, btnRemove, btnGrid, btnLive, btnPhone, btnWall, btnBack, btnReload, btnHome;
+    readonly Label address, emptyText, count, settingsTitle; readonly MemoryBar memory = new MemoryBar();
+    readonly Switch swLow, swLive, swPhone, swMulti; readonly FlatBtn[] fps; readonly ToolTip tips = new ToolTip();
+    readonly FlatBtn btnPop, btnShow, btnMin, btnClose, btnRename, btnRemove, btnGrid, btnWall, btnBack, btnReload, btnHome;
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     readonly float scale;
     WebView2 web; int webToken; string notice; DateTime noticeUntil; bool turnedOff;
@@ -479,39 +612,57 @@ class MainForm : Form
         try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch (ArgumentException) { }   // not possible from a network folder
         var area = Screen.PrimaryScreen.WorkingArea;
         ClientSize = new Size(Math.Min(S(1240), area.Width - S(60)), Math.Min(S(760), area.Height - S(80)));
-        MinimumSize = new Size(S(860), S(560));
+        MinimumSize = new Size(S(960), S(640));
 
         // ----- left: accounts -----
         var side = new TableLayoutPanel { Dock = DockStyle.Left, Width = S(342), BackColor = Theme.Side, ColumnCount = 1, Padding = new Padding(S(14)) };
         side.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        var title = new Label { Text = "Accounts", AutoSize = true, Font = new Font("Segoe UI Semibold", 15f), Margin = new Padding(0, 0, 0, S(8)) };
-        var add = new FlatBtn("+  Add account", true, delegate { AddAccount(); }) { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, S(10)) };
-        list.Dock = DockStyle.Fill; list.BackColor = Theme.Side; list.ItemHeight = S(62); list.Margin = new Padding(0, 0, 0, S(10)); list.AccessibleName = "Account list";
+        var title = new Label { Text = "Accounts", AutoSize = true, Font = new Font("Segoe UI Semibold", 15f), Margin = new Padding(0) };
+        count = Lbl(Theme.Green); count.Anchor = AnchorStyles.Right; count.Margin = new Padding(0, S(6), 0, 0);
+        var head = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, ColumnCount = 2, Margin = new Padding(0, 0, 0, S(10)) };
+        head.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); head.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); head.Controls.Add(title, 0, 0); head.Controls.Add(count, 1, 0);
+        var add = new FlatBtn("+  Add account", false, delegate { AddAccount(); }) { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, S(10)) };
+        list.Dock = DockStyle.Fill; list.BackColor = Theme.Side; list.ItemHeight = S(60); list.Margin = new Padding(0, 0, 0, S(10)); list.AccessibleName = "Account list";
         list.DrawItem += DrawCard;
         list.SelectedIndexChanged += delegate { ShowSelected(); RefreshState(); };
         // Clicking the card that is already selected doesn't count as a change, so leave the preview screen here.
         list.MouseUp += delegate(object o, MouseEventArgs e) { if (wall.Visible && list.SelectedIndex >= 0 && list.IndexFromPoint(e.Location) == list.SelectedIndex) { ShowSelected(); RefreshState(); } };
 
-        btnShow = new FlatBtn("Show game", false, delegate { ShowGame(); });
+        btnShow = new FlatBtn("Show game", true, delegate { ShowGame(); });
         btnMin = new FlatBtn("Minimize", false, delegate { var g = SelectedGame(); if (g != null) { Park(g); ShowWall(); } });
         btnClose = new FlatBtn("Close game", false, delegate { CloseGame(); });
         btnPop = new FlatBtn("Pop out", false, delegate { var g = SelectedGame(); if (g != null) PopOut(g, true); });
         btnRename = new FlatBtn("Rename", false, delegate { RenameAccount(); });
         btnRemove = new FlatBtn("Remove", false, delegate { RemoveAccount(); });
         btnGrid = new FlatBtn("Arrange in grid", false, delegate { Arrange(); });
-        btnLive = new FlatBtn("Live previews: on", false, delegate
+        swLow = new Switch("Low graphics", "Low graphics: off", delegate { RobloxSettings.Low = !RobloxSettings.Low; SettingsChanged(); });
+        fps = new[] { 0, 15, 30, 60 }.Select(v =>
         {
-            live = !live; btnLive.Text = "Live previews: " + (live ? "on" : "off"); EnforceParked(); Settle(2); RefreshState();
-        });
-        btnPhone = new FlatBtn("Phone view: off", false, delegate { ShowPhone(); });
-        btnWall = new FlatBtn("All games", true, delegate { ShowWall(); });
-        btnMulti = new FlatBtn("Turn on", false, delegate { ToggleMulti(); });
-        multi = Lbl(Theme.Text); memory = Lbl(Theme.Dim);
-        multi.Margin = new Padding(0, S(7), S(8), 0);
+            var b = new FlatBtn(v == 0 ? "Default" : v.ToString(), false, delegate { RobloxSettings.Fps = v; SettingsChanged(); }) { Tag = v, Fill = Theme.Side, Margin = new Padding(S(3), S(2), 0, S(2)), AccessibleName = v == 0 ? "FPS limit: Roblox default" : "FPS limit: " + v, Font = new Font("Segoe UI", 9f) };
+            return b;
+        }).ToArray();
+        swLive = new Switch("Live previews", "Live previews: on", delegate { live = !live; EnforceParked(); Settle(2); RefreshState(); });
+        swPhone = new Switch("Phone view", "Phone view: off", delegate { ShowPhone(); });
+        swMulti = new Switch("Multi-Roblox", "Multi-Roblox is off", delegate { ToggleMulti(); });
+        tips.SetToolTip(swLow, "Opens games with Roblox's lowest graphics. Less heat and lag. Applies to the next game you open.");
+        foreach (var b in fps) tips.SetToolTip(b, "Highest frames per second. Applies to the next game you open.");
+        tips.SetToolTip(swLive, "Off: hidden games are really minimized, which uses less power, and their pictures pause.");
+        tips.SetToolTip(swPhone, "Watch your games from a phone on the same Wi-Fi."); tips.SetToolTip(swMulti, "Lets several Robloxes run at the same time.");
 
-        var head1 = Lbl(Theme.Dim); head1.Text = "Selected account";
-        var head2 = Lbl(Theme.Dim); head2.Text = "All games"; head2.Margin = new Padding(0, S(6), 0, 6);
-        var rows = new Control[] { title, add, list, head1, Row(btnShow, btnMin, btnClose, btnPop, btnRename, btnRemove), head2, Row(btnGrid, btnLive, btnPhone), Row(multi, btnMulti), memory };
+        Func<string, Label> section = delegate(string t) { var l = Lbl(Theme.Dim); l.Text = t; l.Font = new Font("Segoe UI Semibold", 9f); l.Margin = new Padding(S(2), S(4), 0, S(6)); return l; };
+        var actions = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 2, Margin = new Padding(0, 0, 0, S(6)) };
+        var six = new[] { btnShow, btnMin, btnPop, btnRename, btnRemove, btnClose }; btnClose.Danger = btnRemove.Danger = true;
+        for (int i = 0; i < 6; i++)
+        {
+            if (i < 3) actions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100 / 3f));
+            six[i].Dock = DockStyle.Fill; six[i].Margin = new Padding(i % 3 == 0 ? 0 : S(3), 0, i % 3 == 2 ? 0 : S(3), S(6)); actions.Controls.Add(six[i], i % 3, i / 3);
+        }
+        var speed = new TableLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, ColumnCount = 5, Margin = new Padding(0), Padding = new Padding(0, 0, S(6), 0) };
+        speed.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); var speedLabel = Lbl(Theme.Text); speedLabel.Text = "FPS limit"; speedLabel.Anchor = AnchorStyles.Left; speedLabel.Margin = new Padding(S(9), 0, 0, 0); speed.Controls.Add(speedLabel, 0, 0);
+        for (int i = 0; i < 4; i++) { speed.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize)); speed.Controls.Add(fps[i], i + 1, 0); }
+        var box = new Box { Padding = new Padding(S(5)), Margin = new Padding(0, 0, 0, S(12)) }; foreach (var c in new Control[] { swLow, speed, swLive, swPhone, swMulti }) { box.RowStyles.Add(new RowStyle(SizeType.AutoSize)); box.Controls.Add(c); }
+        memory.Height = S(30); memory.Margin = new Padding(S(2), 0, 0, 0);
+        var rows = new Control[] { head, add, list, section("Selected account"), actions, settingsTitle = section("Settings"), box, memory };
         side.RowCount = rows.Length;
         for (int i = 0; i < rows.Length; i++)
         {
@@ -520,6 +671,7 @@ class MainForm : Form
         }
 
         // ----- right: browser -----
+        btnWall = new FlatBtn("All games", false, delegate { ShowWall(); });
         btnBack = new FlatBtn("Back", false, delegate { if (Ready() && web.CoreWebView2.CanGoBack) web.CoreWebView2.GoBack(); });
         btnReload = new FlatBtn("Reload", false, delegate { if (Ready()) web.CoreWebView2.Reload(); });
         btnHome = new FlatBtn("Roblox home", false, delegate
@@ -529,7 +681,9 @@ class MainForm : Form
             OpenBrowser(); RefreshState();
         });
         address = Lbl(Theme.Dim); address.Margin = new Padding(S(6), S(7), 0, 0); address.AutoEllipsis = true;
-        var bar = Row(btnWall, btnBack, btnReload, btnHome, address); bar.Dock = DockStyle.Top; bar.WrapContents = false; bar.Padding = new Padding(S(10), S(8), S(10), S(2));
+        btnWall.Glyph = "\uE8A9"; btnGrid.Glyph = "\uE80A"; btnBack.Glyph = "\uE72B"; btnReload.Glyph = "\uE72C"; btnHome.Glyph = "\uE80F"; btnHome.Margin = btnWall.Margin; btnGrid.Margin = new Padding(0, 0, S(18), 6);
+        tips.SetToolTip(btnGrid, "Gives every game its own window, side by side.");
+        var bar = Row(btnWall, btnGrid, btnBack, btnReload, btnHome, address); bar.Dock = DockStyle.Top; bar.WrapContents = false; bar.Padding = new Padding(S(14), S(12), S(10), S(6));
         browserHost.Dock = DockStyle.Fill; browserHost.BackColor = Theme.Main;
         empty.Dock = DockStyle.Fill;
         emptyText = new Label { Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter, ForeColor = Theme.Dim, Font = new Font("Segoe UI", 12f), UseMnemonic = false };
@@ -537,7 +691,7 @@ class MainForm : Form
 
         Controls.Add(browserHost); Controls.Add(bar); Controls.Add(side);
 
-        LoadAccounts();
+        LoadAccounts(); RobloxSettings.Load();
         timer.Interval = 1500; timer.Tick += delegate { RefreshState(); };
         Shown += delegate
         {
@@ -573,7 +727,7 @@ class MainForm : Form
         };
     }
 
-    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); int on = 1; Win.DwmSetWindowAttribute(Handle, 20, ref on, 4); }
+    protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); int on = 1, color = ColorTranslator.ToWin32(Theme.Side); Win.DwmSetWindowAttribute(Handle, 20, ref on, 4); Win.DwmSetWindowAttribute(Handle, 35, ref color, 4); }     // dark title bar
 
     bool Ask(string q) { return MessageBox.Show(this, q, Config.Title, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes; }
     void Tell(string t) { MessageBox.Show(this, t, Config.Title, MessageBoxButtons.OK, MessageBoxIcon.Information); }
@@ -664,25 +818,26 @@ class MainForm : Form
         using (var b = new SolidBrush(Theme.Side)) e.Graphics.FillRectangle(b, e.Bounds);
         if (e.Index < 0 || e.Index >= list.Items.Count) return;
         var a = e.Index < accounts.Count ? accounts[e.Index] : null; var name = a != null ? a.Name : list.Items[e.Index].ToString(); var g = e.Graphics; g.SmoothingMode = SmoothingMode.AntiAlias;
-        var r = new Rectangle(e.Bounds.X, e.Bounds.Y, e.Bounds.Width - 1, e.Bounds.Height - S(6));
-        int d = S(14);
-        using (var p = new GraphicsPath())
-        {
-            p.AddArc(r.X, r.Y, d, d, 180, 90); p.AddArc(r.Right - d, r.Y, d, d, 270, 90); p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90); p.AddArc(r.X, r.Bottom - d, d, d, 90, 90); p.CloseFigure();
-            using (var b = new SolidBrush((e.State & DrawItemState.Selected) != 0 ? Theme.Selected : Theme.Card)) g.FillPath(b, p);
-        }
-        var av = new Rectangle(r.X + S(10), r.Y + (r.Height - S(36)) / 2, S(36), S(36));
+        var r = new Rectangle(e.Bounds.X, e.Bounds.Y, e.Bounds.Width - 1, e.Bounds.Height - S(6)); bool chosen = (e.State & DrawItemState.Selected) != 0; var mine = GameAt(e.Index);
+        Theme.Round(g, chosen ? Theme.Selected : Theme.Card, r, S(9)); if (chosen) Theme.Outline(g, Theme.Accent, r, S(9), S(1) * 1.4f);
+        var av = new Rectangle(r.X + S(10), r.Y + (r.Height - S(34)) / 2, S(34), S(34));
         using (var b = new SolidBrush(Theme.Avatar(e.Index))) g.FillEllipse(b, av);
-        using (var f = new Font("Segoe UI Semibold", 12f)) TextRenderer.DrawText(g, name.Substring(0, 1).ToUpper(), f, av, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+        using (var f = new Font("Segoe UI Semibold", 11.5f)) TextRenderer.DrawText(g, name.Substring(0, 1).ToUpper(), f, av, Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+        if (mine != null || (a != null && a.Launching != null))          // dot on the picture: playing or starting
+        {
+            var dot = new Rectangle(av.Right - S(10), av.Bottom - S(10), S(12), S(12));
+            using (var b = new SolidBrush(chosen ? Theme.Selected : Theme.Card)) g.FillEllipse(b, dot); dot.Inflate(-S(2), -S(2));
+            using (var b = new SolidBrush(mine != null ? Theme.Green : Theme.Amber)) g.FillEllipse(b, dot);
+        }
         int x = av.Right + S(10), w = r.Right - av.Right - S(18);
         var flags = TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.VerticalCenter;
         using (var f = new Font("Segoe UI Semibold", 10.5f)) TextRenderer.DrawText(g, name, f, new Rectangle(x, r.Y + S(6), w, S(22)), Theme.Text, flags);
-        Color c; var s = Status(a, GameAt(e.Index), out c);
+        Color c; var s = Status(a, mine, out c);
         TextRenderer.DrawText(g, s, Font, new Rectangle(x, r.Y + S(28), w, S(20)), c, flags);
     }
     string Status(Account a, Game g, out Color c)
     {
-        if (g != null) { c = Theme.Green; return (Win.IsIconic(g.Window) ? "Minimized" : g.Key == docked ? "Playing here" : inside.Contains(g.Key) ? "Running" : "In its own window") + "  ·  " + g.MemMB + " MB"; }
+        if (g != null) { c = Theme.Green; return (Win.IsIconic(g.Window) ? "Minimized" : g.Key == docked ? "Playing here" : inside.Contains(g.Key) ? "Running" : "In its own window") + "  ·  " + Theme.Memory(g.MemMB); }
         if (a != null && a.Launching != null) { c = Theme.Amber; return "Starting Roblox..."; }
         c = Theme.Dim; return "Not playing";
     }
@@ -761,6 +916,7 @@ class MainForm : Form
             if (games.Count > 0 && Open().Count == 0) CloseHidden(0);
             if (!EnableMulti() && !Ask("Multi-Roblox is off, so this may close the Roblox that is already open. Play anyway?")) return;
         }
+        var problem = RobloxSettings.Apply(false); if (problem != null) Notice("Graphics settings not changed: " + problem);
         a.Launching = DateTime.Now;
         try
         {
@@ -769,6 +925,12 @@ class MainForm : Form
         }
         catch (Exception ex) { a.Launching = null; Tell("Roblox couldn't start: " + ex.Message); }
         RefreshState();
+    }
+    void SettingsChanged()
+    {
+        try { RobloxSettings.Save(); } catch (IOException) { } catch (UnauthorizedAccessException) { }      // Apply tries again
+        Scan(); var problem = RobloxSettings.Apply(games.Count == 0); RefreshState();
+        if (problem != null) Tell("Roblox's graphics settings couldn't be changed yet: " + problem + ".\n\nThis app tries again the next time you press Play.");
     }
     List<Game> Open() { return games.Where(g => g.Window != IntPtr.Zero).OrderBy(g => g.Started).ToList(); }
     // Roblox leaves a windowless copy behind each time a game closes. One that has had a window gets
@@ -819,13 +981,16 @@ class MainForm : Form
         SyncExtras(); KeepInside();
         if (wall.Visible && Open().Count == 0) OpenBrowser();
         bool on = MultiOn(); var open = Open(); var sel = Selected; var game = SelectedGame();
-        multi.Text = on ? "Multi-Roblox is on" : "Multi-Roblox is off"; multi.ForeColor = on ? Theme.Green : Theme.Amber;
-        btnMulti.Text = held.Count > 0 ? "Turn off" : on ? "Take over" : "Turn on";
+        swMulti.Set(on, "Multi-Roblox is " + (on ? "on" : "off"), !on); swLive.Set(live, "Live previews: " + (live ? "on" : "off"), false);
+        if (RobloxSettings.Restoring && games.Count == 0 && accounts.All(a => a.Launching == null)) RobloxSettings.Apply(true);      // the last low-graphics game has closed
+        swLow.Set(RobloxSettings.Low, "Low graphics: " + (RobloxSettings.Low ? "on" : "off"), false); foreach (var b in fps) b.Chosen = (int)b.Tag == RobloxSettings.Fps;
+        settingsTitle.Text = RobloxSettings.Low || RobloxSettings.Fps > 0 ? "Settings  ·  graphics apply to the next game" : "Settings";
+        count.Text = open.Count == 0 ? "" : open.Count + " playing";
         btnShow.Enabled = btnClose.Enabled = game != null; btnMin.Enabled = game != null && (game.Key == docked || !inside.Contains(game.Key)); btnWall.Enabled = open.Count > 0; btnPop.Enabled = game != null && inside.Contains(game.Key); btnRename.Enabled = btnRemove.Enabled = sel != null;
-        btnGrid.Enabled = open.Count > 0; SyncWall();
+        btnGrid.Enabled = open.Count > 0; btnWall.Chosen = wall.Visible; SyncWall();
         btnBack.Enabled = Ready() && web.CoreWebView2.CanGoBack; btnReload.Enabled = Ready(); btnHome.Enabled = sel != null;
         var info = new Microsoft.VisualBasic.Devices.ComputerInfo(); double free = info.AvailablePhysicalMemory / 1073741824.0;
-        memory.Text = open.Count + " open  ·  " + free.ToString("0.0") + " GB memory free" + (free < 2 ? " (low)" : ""); memory.ForeColor = free < 2 ? Theme.Amber : Theme.Dim;
+        memory.Text = free.ToString("0.0") + " GB memory free" + (free < 2 ? " (low)" : ""); memory.Used = 1 - info.AvailablePhysicalMemory / (double)info.TotalPhysicalMemory; memory.Invalidate(); memory.ForeColor = free < 2 ? Theme.Amber : Theme.Dim;
         SyncPhone(); ShowAddress(); list.Invalidate();
     }
     void ShowGame() { var g = SelectedGame(); if (g != null) { ShowInside(g); RefreshState(); } }
@@ -897,13 +1062,13 @@ class MainForm : Form
         if (open.Count == 0 || WindowState == FormWindowState.Minimized) return;
         // Account order, then the rest.
         open = open.OrderBy(g => { int i = accounts.FindIndex(a => a.GameKey == g.Key); return i < 0 ? 999 : i; }).ToList();
-        int gap = S(14), cap = S(34), best = 1, bestW = 0;
+        int gap = S(16), cap = S(42), best = 1, bestW = 0;
         for (int c = 1; c <= open.Count; c++)
         {
             int r = (open.Count + c - 1) / c, tw = Math.Min((wall.Width - gap * (c + 1)) / c, ((wall.Height - gap * (r + 1)) / r - cap) * 4 / 3);
             if (tw > bestW) { bestW = tw; best = c; }
         }
-        int w = Math.Max(S(90), Math.Min(bestW, S(430))), h = w * 3 / 4 + cap;
+        int w = Math.Max(S(90), Math.Min(bestW, S(720))), h = w * 3 / 4 + cap;
         for (int i = 0; i < open.Count; i++)
         {
             var g = open[i]; Tile t; Color c;
@@ -1083,13 +1248,13 @@ class MainForm : Form
         Color c; phone.Update(Open().OrderBy(g => { int i = accounts.FindIndex(a => a.GameKey == g.Key); return i < 0 ? 999 : i; }).ToList(),
             g => { var a = accounts.FirstOrDefault(x => x.GameKey == g.Key); return a != null ? a.Name : "Other Roblox"; }, g => Status(null, g, out c));
     }
-    void StopPhone() { if (phone != null) phone.Stop(); phone = null; btnPhone.Text = "Phone view: off"; }
+    void StopPhone() { if (phone != null) phone.Stop(); phone = null; swPhone.Set(false, "Phone view: off", false); }
     void ShowPhone()
     {
         if (phone == null)
         {
             try { phone = new PhoneView(); } catch (SocketException ex) { Tell("Phone view couldn't start: " + ex.Message); return; }
-            btnPhone.Text = "Phone view: on"; SyncPhone();
+            swPhone.Set(true, "Phone view: on", false); SyncPhone();
         }
         var at = phone.Addresses();
         using (var f = new Form { Text = "Phone view", Font = Font, FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterParent, MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false, BackColor = Theme.Side, ForeColor = Theme.Text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(S(16)) })

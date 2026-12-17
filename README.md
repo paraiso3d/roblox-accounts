@@ -6,6 +6,7 @@ A small Windows app for playing Roblox with several accounts at once.
 - **Live previews.** "All games" shows every running game at once. Click one to play it inside the app; minimize it to send it back.
 - **Several games at the same time**, without one closing another.
 - **Phone view.** Watch all running games live from a phone on the same Wi-Fi. Watch only, off by default.
+- **Low graphics and FPS limit.** Less heat and lag when many games are open.
 - **Light.** About 65 MB while you play, because its browser closes when a game is showing. Each Roblox itself still needs about 1 GB.
 
 This is an unofficial tool and is not connected to Roblox. Roblox does not officially support running several copies, and each game has its own rules about alts, so check them first.
@@ -35,6 +36,14 @@ Click **Phone view**, open the shown address in the phone's browser and type the
 - Only private network addresses are accepted, and Tailscale addresses if the PC uses it. The connection is plain HTTP, so use it on a network you trust, not on public Wi-Fi.
 - The PC has to stay on and awake.
 
+## Low graphics and FPS limit
+
+These are Roblox's own settings, the ones in its in-game menu. Roblox reads them from `%LOCALAPPDATA%\Roblox\GlobalBasicSettings_<number>.xml` when a game starts and writes them back when it closes, so the app sets them again before every Play.
+
+- They apply to the next game you open, not to games already open. A Roblox opened without this app uses them too while they are on.
+- Your own values are kept in `RobloxAccounts-Data\settings.txt` and put back when you turn the options off.
+- Only `FramerateCap`, `GraphicsQualityLevel` and `SavedQualityLevel` are ever changed.
+
 ## How it works
 
 - Roblox checks a named lock to see whether it is already running. The app holds that lock, so each copy starts normally.
@@ -50,4 +59,5 @@ Click **Phone view**, open the shown address in the phone's browser and type the
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /out:tests\StandInGame.exe tests\StandInGame.cs
 python tests\test_app.py "$PWD\RobloxAccounts.exe" "$PWD\tests\StandInGame.exe" "$PWD\tests\shot.ps1"
 python tests\test_phone.py "$PWD\RobloxAccounts.exe" "$PWD\tests\StandInGame.exe"
+python tests\test_graphics.py "$PWD\RobloxAccounts.exe" "$PWD\tests\StandInGame.exe"
 ```
