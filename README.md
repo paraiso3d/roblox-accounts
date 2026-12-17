@@ -5,6 +5,7 @@ A small Windows app for playing Roblox with several accounts at once.
 - **One list for all accounts.** Each has its own browser and its own saved login.
 - **Live previews.** "All games" shows every running game at once. Click one to play it inside the app; minimize it to send it back.
 - **Several games at the same time**, without one closing another.
+- **Phone view.** Watch all running games live from a phone on the same Wi-Fi. Watch only, off by default.
 - **Light.** About 65 MB while you play, because its browser closes when a game is showing. Each Roblox itself still needs about 1 GB.
 
 This is an unofficial tool and is not connected to Roblox. Roblox does not officially support running several copies, and each game has its own rules about alts, so check them first.
@@ -25,6 +26,15 @@ Keep the three `.dll` files next to `RobloxAccounts.exe`. Built with WebView2 ve
 
 You sign in on the real roblox.com page. The app does not read or send passwords or login cookies. The browser engine stores each login in `%USERPROFILE%\RobloxAccounts-Data`. **Never share that folder**: whoever has it may get into your accounts.
 
+## Phone view
+
+Click **Phone view**, open the shown address in the phone's browser and type the 6-digit code. If Windows asks about network access, choose Allow.
+
+- The phone gets live pictures of the Roblox windows and can do nothing else.
+- Each time it is turned on there is a new code. Five wrong codes mean a one-minute wait, and 25 turn it off.
+- Only private network addresses are accepted, and Tailscale addresses if the PC uses it. The connection is plain HTTP, so use it on a network you trust, not on public Wi-Fi.
+- The PC has to stay on and awake.
+
 ## How it works
 
 - Roblox checks a named lock to see whether it is already running. The app holds that lock, so each copy starts normally.
@@ -39,4 +49,5 @@ You sign in on the real roblox.com page. The app does not read or send passwords
 ```powershell
 & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /out:tests\StandInGame.exe tests\StandInGame.cs
 python tests\test_app.py "$PWD\RobloxAccounts.exe" "$PWD\tests\StandInGame.exe" "$PWD\tests\shot.ps1"
+python tests\test_phone.py "$PWD\RobloxAccounts.exe" "$PWD\tests\StandInGame.exe"
 ```

@@ -3,6 +3,7 @@
 // You sign in on the real roblox.com page. This program never reads, stores or sends a
 // password or login cookie itself: the Microsoft Edge engine keeps each login, encrypted for
 // your Windows user, in RobloxAccounts-Data\<account> in your user folder. It never sends clicks or keys to a game.
+// Phone view (off by default) shows live pictures of the games to a phone on the same network that has the code.
 //
 // Written for the C# 5 compiler that ships with Windows (see Build.ps1).
 using System;
@@ -10,9 +11,14 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -75,6 +81,19 @@ static class Win
         var p = new THUMB { Flags = 1 | 4 | 8 | 16, Opacity = 255, Visible = visible ? 1 : 0, ClientOnly = 1, Dest = new RECT { Left = box.Left, Top = box.Top, Right = box.Right, Bottom = box.Bottom } };
         return DwmUpdateThumbnailProperties(t, ref p) == 0;
     }
+    [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
+    [DllImport("user32.dll")] static extern bool IsHungAppWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out RECT r);
+    // A picture of one window, or null if it is minimized, busy or no longer belongs to that program.
+    public static Bitmap Picture(IntPtr h, int pid)
+    {
+        uint p; GetWindowThreadProcessId(h, out p); RECT r;
+        if (p != pid || IsIconic(h) || IsHungAppWindow(h) || !GetClientRect(h, out r) || r.Right < 10 || r.Bottom < 10) return null;
+        var b = new Bitmap(r.Right, r.Bottom, PixelFormat.Format32bppRgb); bool ok;
+        using (var g = Graphics.FromImage(b)) { var dc = g.GetHdc(); try { ok = PrintWindow(h, dc, 3); } finally { g.ReleaseHdc(dc); } }
+        if (ok) return b;
+        b.Dispose(); return null;
+    }
     public static void PutBehind(IntPtr h, IntPtr front) { SetWindowPos(h, front, 0, 0, 0, 0, NoActivate | NoMoveSize); }
     public static Rectangle Bounds(IntPtr h) { RECT r; GetWindowRect(h, out r); return Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom); }
     // Windows keeps a few invisible pixels around a window; returns how many on each side.
@@ -118,6 +137,209 @@ static class Taskbar
     static void Do(Action<ITaskbarList> a) { try { if (bar == null) { bar = (ITaskbarList)new TaskbarList(); bar.HrInit(); } a(bar); } catch (COMException) { bar = null; } }
     public static void Add(IntPtr h) { Do(b => b.AddTab(h)); }
     public static void Remove(IntPtr h) { Do(b => b.DeleteTab(h)); }
+}
+
+// Lets a phone on the same home network watch the games. It can only look: there is no way to click, type or
+// change anything from the phone. Off until the user turns it on, and every time with a new code.
+class PhoneView
+{
+    class Item { public int Id, Pid; public string Key, Name, Status; public IntPtr Window; public byte[][] Pictures = new byte[2][]; public DateTime[] Taken = new DateTime[2]; }
+    const int MaxConnections = 24;
+    readonly object gate = new object(), camera = new object();
+    readonly HashSet<string> signedIn = new HashSet<string>();
+    readonly TcpListener listener; readonly int port; Item[] items = new Item[0]; int nextId = 1, connections, wrong; DateTime pausedUntil;
+    volatile bool stopped;
+    public readonly string Code; public volatile bool TooManyWrongCodes;
+
+    public PhoneView()
+    {
+        var bytes = new byte[4]; using (var rng = new RNGCryptoServiceProvider()) rng.GetBytes(bytes);
+        Code = (BitConverter.ToUInt32(bytes, 0) % 1000000).ToString("000000");
+        for (port = 8765; ; port++)
+            try
+            {
+                // Tests stay on this PC, so they never need a firewall permission.
+                listener = new TcpListener(Config.TestLaunch != null ? IPAddress.Loopback : IPAddress.Any, port) { ExclusiveAddressUse = true };
+                listener.Start(); break;
+            }
+            catch (SocketException) { if (port >= 8775) throw; }
+        new Thread(Listen) { IsBackground = true }.Start();
+    }
+    public void Stop() { stopped = true; listener.Stop(); }
+
+    static bool IsTailscale(IPAddress a) { var b = a.GetAddressBytes(); return b[0] == 100 && (b[1] & 0xC0) == 64; }
+    static bool IsPrivate(IPAddress a)
+    {
+        if (a.AddressFamily != AddressFamily.InterNetwork) return false;
+        var b = a.GetAddressBytes();
+        return b[0] == 10 || b[0] == 127 || (b[0] == 172 && (b[1] & 0xF0) == 16) || (b[0] == 192 && b[1] == 168) || IsTailscale(a);
+    }
+    // What to type on the phone: first the home network, then Tailscale if this PC uses it.
+    public List<string> Addresses()
+    {
+        var found = new List<IPAddress>();
+        if (Config.TestLaunch != null) found.Add(IPAddress.Loopback);
+        else foreach (var n in NetworkInterface.GetAllNetworkInterfaces().Where(x => x.OperationalStatus == OperationalStatus.Up))
+        {
+            var ip = n.GetIPProperties(); bool router = ip.GatewayAddresses.Any(g => g.Address.AddressFamily == AddressFamily.InterNetwork && !g.Address.Equals(IPAddress.Any));
+            found.AddRange(ip.UnicastAddresses.Select(u => u.Address).Where(a => IsPrivate(a) && !IPAddress.IsLoopback(a) && (router || IsTailscale(a))));
+        }
+        return found.OrderBy(a => IsTailscale(a)).Select(a => "http://" + a + ":" + port + (IsTailscale(a) ? "  (Tailscale)" : "")).ToList();
+    }
+
+    public void Update(List<Game> games, Func<Game, string> name, Func<Game, string> status)
+    {
+        lock (gate)
+            items = games.Select(g =>
+            {
+                var i = items.FirstOrDefault(x => x.Key == g.Key) ?? new Item { Id = nextId++, Key = g.Key, Pid = g.Pid };
+                i.Window = g.Window; i.Name = name(g); i.Status = status(g); return i;
+            }).ToArray();
+    }
+
+    void Listen()
+    {
+        while (!stopped)
+        {
+            TcpClient c; try { c = listener.AcceptTcpClient(); } catch (SocketException) { if (stopped) return; Thread.Sleep(100); continue; } catch (ObjectDisposedException) { return; } catch (InvalidOperationException) { return; }
+            if (Interlocked.Increment(ref connections) > MaxConnections) { Interlocked.Decrement(ref connections); c.Close(); continue; }
+            Task.Run(delegate { try { Serve(c); } catch (IOException) { } catch (SocketException) { } catch (ObjectDisposedException) { } finally { c.Close(); Interlocked.Decrement(ref connections); } });
+        }
+    }
+
+    void Serve(TcpClient c)
+    {
+        c.ReceiveTimeout = c.SendTimeout = 4000;
+        if (!IsPrivate(((IPEndPoint)c.Client.RemoteEndPoint).Address)) return;
+        var s = c.GetStream(); var buf = new byte[8192]; int n = 0, end = -1, need = 0; var until = DateTime.Now.AddSeconds(6); string head = "";
+        while (end < 0 || n < end + 4 + need)
+        {
+            if (n == buf.Length || DateTime.Now > until) return;
+            int got = s.Read(buf, n, buf.Length - n); if (got == 0) return; n += got;
+            if (end >= 0) continue;
+            head = Encoding.ASCII.GetString(buf, 0, n); end = head.IndexOf("\r\n\r\n", StringComparison.Ordinal); if (end < 0) continue;
+            head = head.Substring(0, end); int len; if (int.TryParse(Header(head, "Content-Length"), out len)) { if (len < 0 || len > 100) return; need = len; }
+        }
+        var first = head.Split('\r')[0].Split(' '); if (first.Length != 3) return;
+        // Only by number address, so a website can't reach this through a name it controls.
+        var host = Header(head, "Host"); IPAddress ip; if (!IPAddress.TryParse(host.Split(':')[0], out ip)) { Reply(s, "403 Forbidden", "text/plain", "No"); return; }
+        var origin = Header(head, "Origin"); string method = first[0], path = first[1];
+        if (method == "GET" && path == "/") { Reply(s, "200 OK", "text/html; charset=utf-8", Page); return; }
+        if (method == "POST" && path == "/login") { if (origin == "" || origin == "http://" + host) Login(s, Encoding.ASCII.GetString(buf, end + 4, need)); else Reply(s, "403 Forbidden", "text/plain", "No"); return; }
+        var cookie = Header(head, "Cookie").Split(';').Select(x => x.Trim()).FirstOrDefault(x => x.StartsWith("watch=")); bool ok;
+        lock (gate) ok = cookie != null && signedIn.Contains(cookie.Substring(6));
+        if (!ok) { Reply(s, "401 Unauthorized", "text/plain", "Code needed"); return; }
+        if (method == "GET" && path == "/games")
+        {
+            string json; lock (gate) json = "[" + string.Join(",", items.Select(i => "{\"id\":" + i.Id + ",\"name\":" + Json(i.Name) + ",\"status\":" + Json(i.Status) + "}")) + "]";
+            Reply(s, "200 OK", "application/json", json); return;
+        }
+        // /small/<number>?<anything> or /big/<number>?<anything>
+        var parts = path.Split('?')[0].Split('/'); int id;
+        if (method == "GET" && parts.Length == 3 && (parts[1] == "small" || parts[1] == "big") && int.TryParse(parts[2], out id))
+        {
+            var jpg = Picture(id, parts[1] == "big" ? 1 : 0);
+            if (jpg != null) { Reply(s, "200 OK", "image/jpeg", jpg, ""); return; }
+        }
+        Reply(s, "404 Not Found", "text/plain", "Not available");
+    }
+    static string Header(string head, string name)
+    {
+        foreach (var l in head.Split('\n').Skip(1)) if (l.StartsWith(name + ":", StringComparison.OrdinalIgnoreCase)) return l.Substring(name.Length + 1).Trim();
+        return "";
+    }
+    static string Json(string t)
+    {
+        var b = new StringBuilder("\"");
+        foreach (var c in t) if (c < 32 || c > 126 || c == '"' || c == '\\' || c == '<') b.Append("\\u" + ((int)c).ToString("x4")); else b.Append(c);
+        return b.Append('"').ToString();
+    }
+    static void Reply(Stream s, string status, string type, string text) { Reply(s, status, type, Encoding.UTF8.GetBytes(text), ""); }
+    static void Reply(Stream s, string status, string type, byte[] body, string extra)
+    {
+        var h = Encoding.ASCII.GetBytes("HTTP/1.1 " + status + "\r\nContent-Type: " + type + "\r\nContent-Length: " + body.Length + "\r\nConnection: close\r\nCache-Control: no-store\r\n" +
+            "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\n" +
+            "Content-Security-Policy: default-src 'none'; img-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\r\n" + extra + "\r\n");
+        s.Write(h, 0, h.Length); s.Write(body, 0, body.Length); s.Flush();
+    }
+    // Five wrong codes: wait a minute. 25 in total: phone view turns itself off.
+    void Login(Stream s, string code)
+    {
+        string token = null; bool wait;
+        lock (gate)
+        {
+            wait = DateTime.Now < pausedUntil || TooManyWrongCodes;
+            if (!wait && code == Code)
+            {
+                var b = new byte[32]; using (var rng = new RNGCryptoServiceProvider()) rng.GetBytes(b);
+                token = BitConverter.ToString(b).Replace("-", ""); signedIn.Add(token);
+            }
+            else if (!wait)
+            {
+                wrong++; if (wrong % 5 == 0) pausedUntil = DateTime.Now.AddSeconds(Config.TestLaunch != null ? 2 : 60);
+                if (wrong >= 25) TooManyWrongCodes = true;
+            }
+        }
+        if (token != null) Reply(s, "200 OK", "text/plain", Encoding.ASCII.GetBytes("ok"), "Set-Cookie: watch=" + token + "; HttpOnly; SameSite=Strict; Path=/\r\n");
+        else Reply(s, wait ? "429 Too Many Requests" : "403 Forbidden", "text/plain", wait ? "Too many wrong codes. Wait a minute." : "Wrong code");
+        if (TooManyWrongCodes) Stop();
+    }
+    // Pictures are only taken while a phone is asking for them, one at a time, and shared between phones.
+    byte[] Picture(int id, int big)
+    {
+        Item i; lock (gate) i = items.FirstOrDefault(x => x.Id == id); if (i == null) return null;
+        lock (camera)
+        {
+            if (i.Pictures[big] != null && (DateTime.Now - i.Taken[big]).TotalMilliseconds < (big == 1 ? 120 : 300)) return i.Pictures[big];
+            using (var full = Win.Picture(i.Window, i.Pid))
+            {
+                if (full == null) return null;
+                double k = Math.Min(1, (big == 1 ? 960.0 : 480.0) / full.Width);
+                using (var b = new Bitmap(Math.Max(1, (int)(full.Width * k)), Math.Max(1, (int)(full.Height * k)), PixelFormat.Format24bppRgb))
+                using (var m = new MemoryStream()) using (var q = new EncoderParameters(1))
+                {
+                    using (var g = Graphics.FromImage(b)) { g.InterpolationMode = InterpolationMode.Bilinear; g.DrawImage(full, 0, 0, b.Width, b.Height); }
+                    q.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, big == 1 ? 70L : 60L);
+                    b.Save(m, ImageCodecInfo.GetImageEncoders().First(x => x.MimeType == "image/jpeg"), q);
+                    i.Taken[big] = DateTime.Now; return i.Pictures[big] = m.ToArray();
+                }
+            }
+        }
+    }
+
+    const string Page = @"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Roblox Accounts</title><style>
+*{box-sizing:border-box}body{margin:0;background:#111318;color:#eef0f5;font:16px system-ui,sans-serif}[hidden]{display:none!important}
+header{padding:14px 16px;font-weight:600;font-size:19px}#note{color:#a0a6b4;padding:0 16px 12px}
+#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,300px),1fr));gap:12px;padding:0 12px 24px}
+.t{background:#22252d;border:0;border-radius:12px;overflow:hidden;padding:0;color:inherit;font:inherit;text-align:left;width:100%}
+.p{position:relative;aspect-ratio:4/3;background:#000;display:flex;align-items:center;justify-content:center;color:#a0a6b4}.p img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.c{display:flex;justify-content:space-between;gap:10px;padding:11px 13px}.c b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.c span{color:#52c878;font-size:14px;white-space:nowrap}
+#full{position:fixed;inset:0;background:#000;display:flex;flex-direction:column}#full div{flex:1;min-height:0;display:flex}#full img{width:100%;height:100%;object-fit:contain}
+#full button,#login button{border:0;background:#4270eb;color:#fff;font:600 16px system-ui,sans-serif;padding:14px;border-radius:10px;margin:10px}
+#login{max-width:340px;margin:12vh auto 0;padding:0 20px;display:flex;flex-direction:column}#login button{margin:12px 0}
+#code{font-size:30px;letter-spacing:8px;text-align:center;padding:12px;border-radius:10px;border:1px solid #3a3f4c;background:#22252d;color:#fff;width:100%;margin-top:10px}#bad{color:#f0b450;min-height:24px}
+</style></head><body>
+<form id='login' hidden><label for='code'>Type the 6-digit code shown in Roblox Accounts on the PC</label><input id='code' inputmode='numeric' autocomplete='off' maxlength='7'><button>Watch</button><div id='bad' role='alert'></div></form>
+<main id='wall' hidden><header>All games</header><div id='note'></div><div id='grid'></div></main>
+<div id='full' hidden><div><img alt='Live picture of the game'></div><button type='button'>Back to all games</button></div>
+<script>
+const $=i=>document.getElementById(i),tiles={};let big=null;const wait=ms=>new Promise(r=>setTimeout(r,ms));
+const load=(img,url)=>new Promise(r=>{img.onload=()=>r(true);img.onerror=()=>r(false);img.src=url+'?'+Date.now()});
+function show(login){$('login').hidden=!login;$('wall').hidden=login;if(login){big=null;$('full').hidden=true}}
+$('login').onsubmit=async e=>{e.preventDefault();$('bad').textContent='';try{const r=await fetch('/login',{method:'POST',body:$('code').value.replace(/\D/g,'')});
+ if(r.ok){$('code').value='';list()}else $('bad').textContent=await r.text()}catch(x){$('bad').textContent='The PC does not answer.'}};
+function tile(g){const b=document.createElement('button');b.className='t';b.type='button';b.innerHTML='<div class=p><span>Picture paused on the PC</span><img alt="""" hidden></div><div class=c><b></b><span></span></div>';
+ b.onclick=()=>{big=g.id;$('full').hidden=false;$('full').querySelector('img').removeAttribute('src');history.pushState(1,'');watchBig(g.id)};$('grid').append(b);tiles[g.id]=b;watch(g.id,b)}
+async function watch(id,b){const img=b.querySelector('img');while(tiles[id]===b){if(document.hidden||big!==null||$('wall').hidden){await wait(300);continue}
+ img.hidden=!await load(img,'/small/'+id);await wait(img.hidden?1500:350)}}
+async function watchBig(id){const img=$('full').querySelector('img');while(big===id){if(document.hidden){await wait(300);continue}const ok=await load(img,'/big/'+id);if(!tiles[id]&&big===id)history.back();await wait(ok?120:1500)}}
+onpopstate=()=>{big=null;$('full').hidden=true};$('full').querySelector('button').onclick=()=>history.back();
+async function list(){try{const r=await fetch('/games');if(r.status===401){show(true);return}const games=await r.json();show(false);
+ for(const id in tiles)if(!games.some(g=>g.id==id)){tiles[id].remove();delete tiles[id]}
+ for(const g of games){if(!tiles[g.id])tile(g);tiles[g.id].querySelector('b').textContent=g.name;tiles[g.id].querySelector('.c span').textContent=g.status}
+ $('note').textContent=games.length?'Watch only. Tap a game to see it bigger.':'No games are running.'}catch(x){$('note').textContent='The PC does not answer. Is phone view still on?'}}
+list();setInterval(()=>{if(!document.hidden&&$('login').hidden)list()},2500);
+</script></body></html>";
 }
 
 class Account { public string Id; public string Name; public string GameKey; public DateTime? Launching; }
@@ -234,10 +456,12 @@ class MainForm : Form
     readonly CardList list = new CardList();
     readonly Panel browserHost = new Panel(), empty = new Panel();
     readonly Label multi, memory, address, emptyText;
-    readonly FlatBtn btnMulti, btnPop, btnShow, btnMin, btnClose, btnRename, btnRemove, btnGrid, btnLive, btnWall, btnBack, btnReload, btnHome;
+    readonly FlatBtn btnMulti, btnPop, btnShow, btnMin, btnClose, btnRename, btnRemove, btnGrid, btnLive, btnPhone, btnWall, btnBack, btnReload, btnHome;
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     readonly float scale;
     WebView2 web; int webToken; string notice; DateTime noticeUntil; bool turnedOff;
+
+    PhoneView phone;
 
     int S(int v) { return (int)Math.Round(v * scale); }
     static Label Lbl(Color c) { return new Label { AutoSize = true, ForeColor = c, Margin = new Padding(0, 4, 8, 6), UseMnemonic = false }; }
@@ -279,6 +503,7 @@ class MainForm : Form
         {
             live = !live; btnLive.Text = "Live previews: " + (live ? "on" : "off"); EnforceParked(); Settle(2); RefreshState();
         });
+        btnPhone = new FlatBtn("Phone view: off", false, delegate { ShowPhone(); });
         btnWall = new FlatBtn("All games", true, delegate { ShowWall(); });
         btnMulti = new FlatBtn("Turn on", false, delegate { ToggleMulti(); });
         multi = Lbl(Theme.Text); memory = Lbl(Theme.Dim);
@@ -286,7 +511,7 @@ class MainForm : Form
 
         var head1 = Lbl(Theme.Dim); head1.Text = "Selected account";
         var head2 = Lbl(Theme.Dim); head2.Text = "All games"; head2.Margin = new Padding(0, S(6), 0, 6);
-        var rows = new Control[] { title, add, list, head1, Row(btnShow, btnMin, btnClose, btnPop, btnRename, btnRemove), head2, Row(btnGrid, btnLive), Row(multi, btnMulti), memory };
+        var rows = new Control[] { title, add, list, head1, Row(btnShow, btnMin, btnClose, btnPop, btnRename, btnRemove), head2, Row(btnGrid, btnLive, btnPhone), Row(multi, btnMulti), memory };
         side.RowCount = rows.Length;
         for (int i = 0; i < rows.Length; i++)
         {
@@ -343,6 +568,7 @@ class MainForm : Form
                 Taskbar.Add(g.Window);
                 if (Win.OffScreen(g.Window)) { var b = Win.Bounds(g.Window); Win.Place(g.Window, new Rectangle(scr.X + S(40 + 40 * n), scr.Y + S(30 + 40 * n), b.Width, b.Height)); n++; }
             }
+            if (phone != null) phone.Stop();
             DropBrowser(); DisableMulti();
         };
     }
@@ -600,7 +826,7 @@ class MainForm : Form
         btnBack.Enabled = Ready() && web.CoreWebView2.CanGoBack; btnReload.Enabled = Ready(); btnHome.Enabled = sel != null;
         var info = new Microsoft.VisualBasic.Devices.ComputerInfo(); double free = info.AvailablePhysicalMemory / 1073741824.0;
         memory.Text = open.Count + " open  ·  " + free.ToString("0.0") + " GB memory free" + (free < 2 ? " (low)" : ""); memory.ForeColor = free < 2 ? Theme.Amber : Theme.Dim;
-        ShowAddress(); list.Invalidate();
+        SyncPhone(); ShowAddress(); list.Invalidate();
     }
     void ShowGame() { var g = SelectedGame(); if (g != null) { ShowInside(g); RefreshState(); } }
 
@@ -845,6 +1071,42 @@ class MainForm : Form
             Win.RECT q; Win.GetWindowRect(win, out q); int rw = q.Right - q.Left, rh = q.Bottom - q.Top;
             if (rw > w || rh > h)
                 Win.SetWindowPos(win, IntPtr.Zero, area.X + (rw > w && cols > 1 ? c * Math.Max(0, area.Width - rw) / (cols - 1) : c * w), area.Y + (rh > h && rows > 1 ? r * Math.Max(0, area.Height - rh) / (rows - 1) : r * h), 0, 0, 0x11);
+        }
+        RefreshState();
+    }
+
+    // ---------- phone view ----------
+    void SyncPhone()
+    {
+        if (phone != null && phone.TooManyWrongCodes) { StopPhone(); Notice("Phone view turned off: someone typed too many wrong codes"); }
+        if (phone == null) return;
+        Color c; phone.Update(Open().OrderBy(g => { int i = accounts.FindIndex(a => a.GameKey == g.Key); return i < 0 ? 999 : i; }).ToList(),
+            g => { var a = accounts.FirstOrDefault(x => x.GameKey == g.Key); return a != null ? a.Name : "Other Roblox"; }, g => Status(null, g, out c));
+    }
+    void StopPhone() { if (phone != null) phone.Stop(); phone = null; btnPhone.Text = "Phone view: off"; }
+    void ShowPhone()
+    {
+        if (phone == null)
+        {
+            try { phone = new PhoneView(); } catch (SocketException ex) { Tell("Phone view couldn't start: " + ex.Message); return; }
+            btnPhone.Text = "Phone view: on"; SyncPhone();
+        }
+        var at = phone.Addresses();
+        using (var f = new Form { Text = "Phone view", Font = Font, FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterParent, MinimizeBox = false, MaximizeBox = false, ShowInTaskbar = false, BackColor = Theme.Side, ForeColor = Theme.Text, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Padding = new Padding(S(16)) })
+        using (var big = new Font("Segoe UI Semibold", 17f))
+        {
+            var rows = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.TopDown, WrapContents = false, Location = new Point(S(16), S(12)) };
+            Action<string, Font, Color> line = delegate(string t, Font font, Color color) { var l = Lbl(color); l.Text = t; l.Font = font; l.MaximumSize = new Size(S(440), 0); rows.Controls.Add(l); };
+            if (at.Count == 0) line("This PC isn't connected to a home network right now.", Font, Theme.Amber);
+            else line("1.  On your phone, use the same Wi-Fi as this PC and open this in the browser:", Font, Theme.Dim);
+            foreach (var a in at) line(a, big, Theme.Text);
+            line("2.  Type this code:", Font, Theme.Dim); line(phone.Code.Insert(3, " "), big, Theme.Green);
+            line("If Windows asks about network access, choose Allow. If the phone can't open the page, that permission is usually missing.", Font, Theme.Dim);
+            line("The phone can only watch. Anyone with this code on your network can watch too, until you turn this off or close the app.", Font, Theme.Dim);
+            var ok = new FlatBtn("Done", true, null) { DialogResult = DialogResult.OK }; var off = new FlatBtn("Turn off", false, null) { DialogResult = DialogResult.Abort };
+            var buttons = Row(ok, off); buttons.Dock = DockStyle.None; buttons.Margin = new Padding(0, S(10), 0, 0); rows.Controls.Add(buttons);
+            f.Controls.Add(rows); f.AcceptButton = ok; f.CancelButton = ok;
+            if (f.ShowDialog(this) == DialogResult.Abort) StopPhone();
         }
         RefreshState();
     }
